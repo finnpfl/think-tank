@@ -3,6 +3,7 @@
 import { createClient } from 'npm:@supabase/supabase-js@2'
 import { decodeBase64 } from 'jsr:@std/encoding@1/base64'
 import { background, cors, json } from '../_shared/cors.ts'
+import { serviceKey, SUPABASE_URL } from '../_shared/env.ts'
 import { findUrl } from '../_shared/extract.ts'
 import { processItem, type ItemRow } from '../_shared/process.ts'
 
@@ -23,7 +24,7 @@ Deno.serve(async (req) => {
   const given = req.headers.get('x-capture-token') ?? new URL(req.url).searchParams.get('token') ?? ''
   if (expected.length < 16 || !safeEqual(given, expected)) return json({ error: 'Falsches Token' }, 401)
 
-  const db = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, {
+  const db = createClient(SUPABASE_URL, serviceKey(), {
     auth: { persistSession: false },
   })
 

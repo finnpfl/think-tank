@@ -2,6 +2,7 @@
 // Läuft mit den Rechten des angemeldeten Nutzers (Row Level Security greift).
 import { createClient } from 'npm:@supabase/supabase-js@2'
 import { background, cors, json } from '../_shared/cors.ts'
+import { anonKey, SUPABASE_URL } from '../_shared/env.ts'
 import { processItem, type ItemRow } from '../_shared/process.ts'
 
 Deno.serve(async (req) => {
@@ -9,8 +10,7 @@ Deno.serve(async (req) => {
   if (req.method !== 'POST') return json({ error: 'POST erwartet' }, 405)
 
   const auth = req.headers.get('authorization') ?? ''
-  const anonKey = Deno.env.get('SUPABASE_ANON_KEY')!
-  const db = createClient(Deno.env.get('SUPABASE_URL')!, anonKey, {
+  const db = createClient(SUPABASE_URL, anonKey(), {
     global: { headers: { authorization: auth } },
     auth: { persistSession: false },
   })
