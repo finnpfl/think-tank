@@ -36,27 +36,28 @@ Deno.serve(async (req) => {
   }
   if (!userId) return json({ error: 'Kein Nutzer angelegt' }, 500)
 
-  // Eingabe lesen: JSON {text, url, image(base64), mime} oder Formular mit Datei "file"
+  // Eingabe lesen: JSON {text, url, image(base64), mime} oder Formular mit Datei(en) "file"
   let text = ''
   let url = ''
-  let image: { bytes: Uint8Array; mime: string } | null = null
+  const images: { bytes: Uint8Array; mime: string }[] = []
   const type = req.headers.get('content-type') ?? ''
   try {
     if (type.includes('multipart/form-data') || type.includes('application/x-www-form-urlencoded')) {
       const form = await req.formData()
       text = String(form.get('text') ?? '')
       url = String(form.get('url') ?? '')
-      const file = form.get('file')
-      if (file && typeof file !== 'string' && file.size > 0) {
-        image = { bytes: new Uint8Array(await file.arrayBuffer()), mime: file.type || 'image/jpeg' }
+      for (const file of form.getAll('file')) {
+        if (typeof file !== 'string' && file.size > 0) {
+          images.push({ bytes: new Uint8Array(await file.arrayBuffer()), mime: file.type || 'image/jpeg' })
+        }
       }
     } else if (type.startsWith('image/')) {
-      image = { bytes: new Uint8Array(await req.arrayBuffer()), mime: type.split(';')[0] }
+      images.push({ bytes: new Uint8Array(await req.arrayBuffer()), mime: type.split(';')[0] })
     } else {
       const body = await req.json().catch(() => ({}))
       text = String(body.text ?? '')
       url = String(body.url ?? '')
-      if (body.image) image = { bytes: decodeBase64(String(body.image).replace(/^data:[^,]+,/, '')), mime: body.mime || 'image/jpeg' }
+      if (body.image) images.push({ bytes: decodeBase64(String(body.image).replace(/^data:[^,]+,/, '')), mime: body.mime || 'image/jpeg' })
     }
   } catch (e) {
     return json({ error: `Eingabe nicht lesbar: ${e}` }, 400)
@@ -64,28 +65,24 @@ Deno.serve(async (req) => {
 
   text = text.trim()
   url = url.trim() || findUrl(text) || ''
-  if (!text && !url && !image) return json({ error: 'Nichts zum Speichern' }, 400)
-  if (image && image.bytes.byteLength > 15_000_000) return json({ error: 'Bild zu groß (max. 15 MB)' }, 413)
+  if (!text && !url && images.length === 0) return json({ error: 'Nichts zum Speichern' }, 400)
+  if (images.some((i) => i.bytes.byteLength > 15_000_000)) return json({ error: 'Bild zu groß (max. 15 MB)' }, 413)
 
-  const id = crypto.randomUUID()
-  let imagePath: string | null = null
-  if (image) {
-    imagePath = `${userId}/images/${id}.${extFor(image.mime)}`
-    const up = await db.storage.from('uploads').upload(imagePath, image.bytes, { contentType: image.mime })
+  const rawText = text && text !== url ? text : null
+  const rows: ItemRow[] = []
+  if (images.length === 0) {
+    rows.push({ id: crypto.randomUUID(), user_id: userId, kind: url ? 'link' : 'note', source_url: url || null, raw_text: rawText, image_path: null, thumb_path: null })
+  }
+  for (const img of images.slice(0, 10)) {
+    const id = crypto.randomUUID()
+    const path = `${userId}/images/${id}.${extFor(img.mime)}`
+    const up = await db.storage.from('uploads').upload(path, img.bytes, { contentType: img.mime })
     if (up.error) return json({ error: `Upload fehlgeschlagen: ${up.error.message}` }, 500)
+    rows.push({ id, user_id: userId, kind: 'image', source_url: url || null, raw_text: rawText, image_path: path, thumb_path: null })
   }
-
-  const row = {
-    id,
-    user_id: userId,
-    kind: image ? 'image' : url ? 'link' : 'note',
-    source_url: url || null,
-    raw_text: text && text !== url ? text : null,
-    image_path: imagePath,
-  }
-  const { error } = await db.from('items').insert(row)
+  const { error } = await db.from('items').insert(rows.map(({ thumb_path: _t, ...r }) => r))
   if (error) return json({ error: error.message }, 500)
 
-  background(processItem(db, { ...row, thumb_path: null } as ItemRow))
-  return json({ ok: true, id, message: 'Im Think Tank gespeichert ✓' })
+  background((async () => { for (const r of rows) await processItem(db, r) })())
+  return json({ ok: true, count: rows.length, message: 'Im Think Tank gespeichert ✓' })
 })
