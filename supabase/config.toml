@@ -1,0 +1,8 @@
+# Minimale Supabase-Konfiguration für dieses Projekt.
+project_id = "think-tank"
+
+[functions.process-item]
+verify_jwt = false  # Anmeldung wird in der Funktion selbst geprüft
+
+[functions.capture]
+verify_jwt = false  # Schutz über CAPTURE_TOKEN

@@ -1,0 +1,90 @@
+// Eingang für den iOS-/Mac-Kurzbefehl ("Teilen > Think Tank").
+// Schutz über ein geheimes Token (Header "x-capture-token"), weil der Kurzbefehl nicht angemeldet ist.
+import { createClient } from 'npm:@supabase/supabase-js@2'
+import { decodeBase64 } from 'jsr:@std/encoding@1/base64'
+import { background, cors, json } from '../_shared/cors.ts'
+import { findUrl } from '../_shared/extract.ts'
+import { processItem, type ItemRow } from '../_shared/process.ts'
+
+function safeEqual(a: string, b: string) {
+  if (a.length !== b.length) return false
+  let r = 0
+  for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  return r === 0
+}
+
+const extFor = (mime: string) => ({ 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif', 'image/heic': 'heic' })[mime] ?? 'jpg'
+
+Deno.serve(async (req) => {
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
+  if (req.method !== 'POST') return json({ error: 'POST erwartet' }, 405)
+
+  const expected = Deno.env.get('CAPTURE_TOKEN') ?? ''
+  const given = req.headers.get('x-capture-token') ?? new URL(req.url).searchParams.get('token') ?? ''
+  if (expected.length < 16 || !safeEqual(given, expected)) return json({ error: 'Falsches Token' }, 401)
+
+  const db = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, {
+    auth: { persistSession: false },
+  })
+
+  // Wem gehört der Eintrag? Es gibt nur einen Nutzer.
+  let userId = Deno.env.get('OWNER_USER_ID')
+  if (!userId) {
+    const { data } = await db.auth.admin.listUsers({ page: 1, perPage: 1 })
+    userId = data?.users?.[0]?.id
+  }
+  if (!userId) return json({ error: 'Kein Nutzer angelegt' }, 500)
+
+  // Eingabe lesen: JSON {text, url, image(base64), mime} oder Formular mit Datei "file"
+  let text = ''
+  let url = ''
+  let image: { bytes: Uint8Array; mime: string } | null = null
+  const type = req.headers.get('content-type') ?? ''
+  try {
+    if (type.includes('multipart/form-data') || type.includes('application/x-www-form-urlencoded')) {
+      const form = await req.formData()
+      text = String(form.get('text') ?? '')
+      url = String(form.get('url') ?? '')
+      const file = form.get('file')
+      if (file && typeof file !== 'string' && file.size > 0) {
+        image = { bytes: new Uint8Array(await file.arrayBuffer()), mime: file.type || 'image/jpeg' }
+      }
+    } else if (type.startsWith('image/')) {
+      image = { bytes: new Uint8Array(await req.arrayBuffer()), mime: type.split(';')[0] }
+    } else {
+      const body = await req.json().catch(() => ({}))
+      text = String(body.text ?? '')
+      url = String(body.url ?? '')
+      if (body.image) image = { bytes: decodeBase64(String(body.image).replace(/^data:[^,]+,/, '')), mime: body.mime || 'image/jpeg' }
+    }
+  } catch (e) {
+    return json({ error: `Eingabe nicht lesbar: ${e}` }, 400)
+  }
+
+  text = text.trim()
+  url = url.trim() || findUrl(text) || ''
+  if (!text && !url && !image) return json({ error: 'Nichts zum Speichern' }, 400)
+  if (image && image.bytes.byteLength > 15_000_000) return json({ error: 'Bild zu groß (max. 15 MB)' }, 413)
+
+  const id = crypto.randomUUID()
+  let imagePath: string | null = null
+  if (image) {
+    imagePath = `${userId}/images/${id}.${extFor(image.mime)}`
+    const up = await db.storage.from('uploads').upload(imagePath, image.bytes, { contentType: image.mime })
+    if (up.error) return json({ error: `Upload fehlgeschlagen: ${up.error.message}` }, 500)
+  }
+
+  const row = {
+    id,
+    user_id: userId,
+    kind: image ? 'image' : url ? 'link' : 'note',
+    source_url: url || null,
+    raw_text: text && text !== url ? text : null,
+    image_path: imagePath,
+  }
+  const { error } = await db.from('items').insert(row)
+  if (error) return json({ error: error.message }, 500)
+
+  background(processItem(db, { ...row, thumb_path: null } as ItemRow))
+  return json({ ok: true, id, message: 'Im Think Tank gespeichert ✓' })
+})
