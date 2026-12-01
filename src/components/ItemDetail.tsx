@@ -78,6 +78,12 @@ export default function ItemDetail({ api, item, collections, onClose, onTag, toa
             {mapsUrl && <a className="btn small" href={mapsUrl} target="_blank" rel="noreferrer">In Karten öffnen</a>}
           </div>
         )}
+        {item.lat != null && (
+          <p className="muted small">
+            Ortssuche: Powered by <a href="https://www.geoapify.com/" target="_blank">Geoapify</a>
+            {' · © '}<a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a>
+          </p>
+        )}
 
         {item.tags.length > 0 && (
           <div className="tags">{item.tags.map((t) => <button key={t} className="tag" onClick={() => { onTag(t); onClose() }}>#{t}</button>)}</div>

@@ -21,7 +21,7 @@ export default function MapView({ items, collections, onOpen }: Props) {
     map.current = L.map(el.current, { zoomControl: true }).setView([51.2, 10.4], 5)
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       maxZoom: 19,
-      attribution: '© OpenStreetMap',
+      attribution: '© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a> | Powered by <a href="https://www.geoapify.com/" target="_blank">Geoapify</a>',
     }).addTo(map.current)
     layer.current = L.layerGroup().addTo(map.current)
     return () => { map.current?.remove(); map.current = null }

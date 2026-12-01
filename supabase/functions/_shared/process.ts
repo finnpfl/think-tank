@@ -147,38 +147,49 @@ export async function processItem(db: SupabaseClient, item: ItemRow): Promise<vo
   }
 }
 
-// Kostenlose Ortssuche mit OpenStreetMap-Daten: zuerst Nominatim, als Reserve Photon.
-// Nominatim erlaubt höchstens eine Anfrage pro Sekunde, deshalb die Pause dazwischen.
-async function geocode(variants: (string | undefined)[][]): Promise<{ lat: number; lng: number } | null> {
-  // Nur Suchen mit mindestens zwei Angaben, sonst landet z. B. "Café Central" in der falschen Stadt.
-  const queries = [...new Set(variants.map((v) => v.filter((x) => x?.trim())).filter((v) => v.length >= 2).map((v) => v.join(', ')))]
-  for (const [i, q] of queries.entries()) {
-    if (i > 0) await new Promise((r) => setTimeout(r, 1100))
-    const res = await searchPlace(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(q)}`)
-    if (res === null) break // Dienst nicht erreichbar oder lehnt ab: nicht weiter anfragen
-    const hit = (res as { lat: string; lon: string }[])[0]
-    if (hit) return { lat: Number(hit.lat), lng: Number(hit.lon) }
-  }
-  if (queries[0]) {
-    const res = await searchPlace(`https://photon.komoot.io/api/?limit=1&lang=de&q=${encodeURIComponent(queries[0])}`)
-    const c = (res as { features?: { geometry: { coordinates: [number, number] } }[] } | null)?.features?.[0]?.geometry.coordinates
-    if (c) return { lat: c[1], lng: c[0] }
-  }
-  return null
+// Ortssuche über Geoapify (eigener kostenloser Schlüssel, max. 5 Anfragen pro Sekunde).
+// Übertragen werden nur Name/Adresse, Stadt und Land des erkannten Ortes.
+interface GeoResult {
+  lat: number
+  lon: number
+  result_type?: string
+  rank?: { confidence?: number; match_type?: string }
 }
 
-async function searchPlace(url: string): Promise<unknown | null> {
-  const host = new URL(url).hostname
-  try {
-    const res = await fetch(url, {
-      headers: { 'user-agent': 'think-tank-personal-app/1.0', 'accept-language': 'de' },
-      signal: AbortSignal.timeout(6000),
-    })
-    if (res.ok) return await res.json()
-    await res.body?.cancel()
-    console.warn(`Ortssuche ${host}: HTTP ${res.status}`)
-  } catch (e) {
-    console.warn(`Ortssuche ${host}: ${(e as Error)?.name}`)
+// Lieber kein Pin als ein falscher: Treffer, die nur Stadt, Postleitzahl oder Land treffen, zählen nicht.
+export function isReliable(r: GeoResult): boolean {
+  return Number.isFinite(r.lat) && Number.isFinite(r.lon)
+    && ['amenity', 'building', 'street'].includes(r.result_type ?? '')
+    && !/^match_by_(postcode|city|country)/.test(r.rank?.match_type ?? '')
+    && (r.rank?.confidence ?? 0) >= 0.5
+}
+
+async function geocode(variants: (string | undefined)[][]): Promise<{ lat: number; lng: number } | null> {
+  const apiKey = Deno.env.get('GEOAPIFY_API_KEY')
+  if (!apiKey) {
+    console.warn('Ortssuche: GEOAPIFY_API_KEY fehlt')
+    return null
+  }
+  // Nur Suchen mit mindestens zwei Angaben, sonst landet z. B. "Café Central" in der falschen Stadt.
+  const queries = [...new Set(variants.map((v) => v.filter((x) => x?.trim())).filter((v) => v.length >= 2).map((v) => v.join(', ')))]
+  for (const [i, text] of queries.entries()) {
+    if (i > 0) await new Promise((r) => setTimeout(r, 300))
+    try {
+      const params = new URLSearchParams({ text, format: 'json', limit: '1', lang: 'de', bias: 'countrycode:none', apiKey })
+      const res = await fetch(`https://api.geoapify.com/v1/geocode/search?${params}`, { signal: AbortSignal.timeout(6000) })
+      if (!res.ok) {
+        await res.body?.cancel()
+        console.warn(`Ortssuche Geoapify: HTTP ${res.status}`)
+        return null // Dienst lehnt ab: nicht weiter anfragen
+      }
+      const hit = ((await res.json()) as { results?: GeoResult[] }).results?.[0]
+      if (hit && isReliable(hit)) return { lat: hit.lat, lng: hit.lon }
+      console.log(`Ortssuche Geoapify: kein sicherer Treffer (${hit?.result_type ?? 'leer'}, ${hit?.rank?.match_type ?? '-'}, ${hit?.rank?.confidence ?? '-'})`)
+    } catch (e) {
+      // Nur die Fehlerart protokollieren, denn die Adresse der Anfrage enthält den Schlüssel.
+      console.warn(`Ortssuche Geoapify: ${(e as Error)?.name}`)
+      return null
+    }
   }
   return null
 }

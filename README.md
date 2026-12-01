@@ -17,7 +17,7 @@ App "Speichern"  ─────────►  Funktion "process-item" ┘
 - **Oberfläche:** `src/` (React). Liegt auf GitHub Pages.
 - **Datenbank:** `supabase/migrations/` legt die Tabellen an. Durch Row Level Security sieht nur der angemeldete Nutzer seine Daten.
 - **KI-Funktionen:** `supabase/functions/` (laufen bei Supabase).
-- **Geheimnisse:** Gemini-Schlüssel und Kurzbefehl-Token liegen nur bei Supabase (`supabase secrets`), nie im Code.
+- **Geheimnisse:** Gemini-Schlüssel, Geoapify-Schlüssel und Kurzbefehl-Token liegen nur bei Supabase (`supabase secrets`), nie im Code.
 
 ## Einrichtung (einmalig)
 
@@ -28,6 +28,11 @@ App "Speichern"  ─────────►  Funktion "process-item" ┘
    supabase login
    ./scripts/setup.sh <PROJEKT-KENNUNG>
    ```
+   Für Orte auf der Karte zusätzlich einen kostenlosen Schlüssel auf myprojects.geoapify.com erstellen und hinterlegen:
+   ```bash
+   ./scripts/geoapify-key.sh
+   ```
+   Einen Gemini-Schlüssel später austauschen: `./scripts/gemini-key.sh`
 4. **Nutzer anlegen:** Supabase → Authentication → Users → „Add user“ → E-Mail + Passwort, „Auto Confirm User“ an.
 5. **Registrierung sperren:** Supabase → Authentication → Sign In / Providers → „Allow new users to sign up“ **aus**.
 6. **Veröffentlichen:** `git push`. GitHub Actions baut die App und legt sie auf GitHub Pages.
@@ -48,4 +53,5 @@ Adresse und Token stehen nach der Einrichtung in `.secrets/` (nicht im Git). Anl
 npm install
 npm run demo     # Demo-Modus ohne Server (Beispieldaten, KI simuliert)
 npm run dev      # mit echtem Supabase (.env nötig)
+deno test --allow-env tests/   # Server-Logik testen
 ```

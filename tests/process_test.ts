@@ -1,7 +1,7 @@
 // Testet die Aufbereitung ohne echte Datenbank, ohne echtes Gemini und ohne Internet.
 // Aufruf:  deno test --allow-env tests/
 import { cleanCollectionName } from '../supabase/functions/_shared/gemini.ts'
-import { processItem } from '../supabase/functions/_shared/process.ts'
+import { isReliable, processItem } from '../supabase/functions/_shared/process.ts'
 
 // deno-lint-ignore-file no-explicit-any
 function check(ok: boolean, msg: string) {
@@ -13,8 +13,13 @@ const ANSWER = {
   collection: 'wien', collection_emoji: 'x', place: { name: 'Café Sperl', city: 'Wien', country: 'Österreich' },
 }
 
-async function run(gemini: Array<() => Response>, nominatim = () => new Response('[{"lat":"48.2","lon":"16.36"}]')) {
+const hit = (extra = {}) => new Response(JSON.stringify({
+  results: [{ lat: 48.2, lon: 16.36, result_type: 'amenity', rank: { confidence: 1, match_type: 'full_match' }, ...extra }],
+}))
+
+async function run(gemini: Array<() => Response>, geo: () => Response = () => hit()) {
   Deno.env.set('GEMINI_API_KEY', 'test')
+  Deno.env.set('GEOAPIFY_API_KEY', 'test')
   Deno.env.delete('GEMINI_MODEL')
   const searches: string[] = []
   const models: string[] = [], updates: any[] = [], uploads: string[] = [], inserts: any[] = []
@@ -25,9 +30,11 @@ async function run(gemini: Array<() => Response>, nominatim = () => new Response
       models.push(url.match(/models\/([^:]+)/)![1])
       return Promise.resolve().then(gemini[models.length - 1])
     }
-    if (url.includes('nominatim')) searches.push(new URL(url).searchParams.get('q')!)
-    if (url.includes('nominatim')) return Promise.resolve(nominatim())
-    if (url.includes('photon')) return Promise.resolve(new Response('{"features":[{"geometry":{"coordinates":[16.4,48.1]}}]}'))
+    if (url.includes('api.geoapify.com')) {
+      searches.push(new URL(url).searchParams.get('text')!)
+      return Promise.resolve(geo())
+    }
+    if (/nominatim|photon/.test(url)) throw new Error('gesperrter Dienst angefragt')
     if (url.endsWith('.jpg')) return Promise.resolve(new Response(new Uint8Array(500), { headers: { 'content-type': 'image/jpeg' } }))
     return Promise.resolve(new Response(
       '<html><head><title>Sperl</title><meta property="og:image" content="https://example.com/a.jpg"></head><body><main>Kaffeehaus in Wien</main></body></html>',
@@ -77,9 +84,18 @@ Deno.test('Antwortet Gemini nie, steht eine verständliche Meldung im Eintrag', 
   check(r.final.error.includes('nicht rechtzeitig'), r.final.error)
 })
 
-Deno.test('Lehnt Nominatim ab, findet Photon den Ort (Breite/Länge nicht vertauscht)', async () => {
-  const r = await run([ok], () => new Response('', { status: 429 }))
-  check(r.final.status === 'done' && r.final.lat === 48.1 && r.final.lng === 16.4, `Ort: ${r.final.lat}, ${r.final.lng}`)
+Deno.test('Lehnt Geoapify ab, wird der Eintrag ohne Ort fertig und es folgt keine zweite Anfrage', async () => {
+  const r = await run([ok], () => new Response('', { status: 403 }))
+  check(r.final.status === 'done' && r.final.lat === undefined, `Ort: ${r.final.lat}`)
+  check(r.searches.length === 1, `Anfragen: ${r.searches.length}`)
+})
+
+Deno.test('Unsichere Treffer ergeben keinen Pin', async () => {
+  const r = await run([ok], () => hit({ result_type: 'city', rank: { confidence: 1, match_type: 'match_by_city_or_disrict' } }))
+  check(r.final.status === 'done' && r.final.lat === undefined, 'Pin trotz Stadttreffer')
+  const base = { lat: 1, lon: 2, result_type: 'amenity' }
+  check(isReliable({ ...base, rank: { confidence: 0.9, match_type: 'full_match' } }), 'guter Treffer verworfen')
+  check(!isReliable({ ...base, rank: { confidence: 0.2, match_type: 'full_match' } }), 'unsicherer Treffer akzeptiert')
 })
 
 Deno.test('Sammlung mit Emoji im Namen erzeugt keine doppelte Sammlung', async () => {
