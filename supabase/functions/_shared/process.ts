@@ -2,7 +2,7 @@
 import type { SupabaseClient } from 'npm:@supabase/supabase-js@2'
 import { encodeBase64 } from 'jsr:@std/encoding@1/base64'
 import { fetchImage, fetchPage, findUrl, isInstagram, type PageInfo } from './extract.ts'
-import { analyze, type Part } from './gemini.ts'
+import { analyze, cleanCollectionName, type Part } from './gemini.ts'
 
 export interface ItemRow {
   id: string
@@ -17,7 +17,7 @@ export interface ItemRow {
 export function config() {
   const apiKey = Deno.env.get('GEMINI_API_KEY')
   if (!apiKey) throw new Error('GEMINI_API_KEY fehlt (supabase secrets set GEMINI_API_KEY=...)')
-  return { apiKey, model: Deno.env.get('GEMINI_MODEL') || 'gemini-flash-latest' }
+  return { apiKey, model: Deno.env.get('GEMINI_MODEL') || 'gemini-3.5-flash-lite' }
 }
 
 const extFor = (mime: string) => ({ 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif', 'image/heic': 'heic' })[mime] ?? 'jpg'
@@ -91,13 +91,16 @@ export async function processItem(db: SupabaseClient, item: ItemRow): Promise<vo
 
     // 4) Bestehende Sammlungen mitgeben, damit die KI einsortieren kann
     const { data: cols } = await db.from('collections').select('id,name,emoji').eq('user_id', item.user_id)
-    const colList = (cols ?? []).map((c) => `${c.emoji ?? ''} ${c.name}`.trim()).join(', ')
+    // Nur die Namen ohne Emoji, sonst übernimmt die KI das Emoji in den Namen.
+    const colList = (cols ?? []).map((c) => cleanCollectionName(c.name) || c.name).join(', ')
     parts.push({ text: `Bestehende Sammlungen: ${colList || '(noch keine)'}` })
 
     const a = await analyze({ apiKey, model, parts })
 
     // 5) Sammlung finden oder anlegen
-    let collection = (cols ?? []).find((c) => c.name.toLowerCase() === a.collection.toLowerCase())
+    const wanted = a.collection.toLowerCase()
+    let collection = (cols ?? []).find((c) => c.name.toLowerCase() === wanted)
+      ?? (cols ?? []).find((c) => cleanCollectionName(c.name).toLowerCase() === wanted)
     if (!collection) {
       const ins = await db
         .from('collections')
@@ -116,8 +119,12 @@ export async function processItem(db: SupabaseClient, item: ItemRow): Promise<vo
     if (a.place) {
       update.place_name = a.place.name ?? null
       update.address = [a.place.address, a.place.city, a.place.country].filter(Boolean).join(', ') || null
-      const geo = await geocode([a.place.name, a.place.address, a.place.city, a.place.country].filter(Boolean).join(', '))
-        ?? await geocode([a.place.name, a.place.city].filter(Boolean).join(', '))
+      const { name, address, city, country } = a.place
+      // Falls die KI alles ins Adressfeld schreibt: auch Name + letzte Adressteile (Stadt, Land) versuchen.
+      const tail = (address ?? '').split(',').map((x) => x.trim()).filter(Boolean).slice(1).slice(-2)
+      const geo = await geocode(city?.trim()
+        ? [[name, city, country], [name, address, city, country], [address, city, country]]
+        : [[name, ...tail], [name, address, country]])
       if (geo) Object.assign(update, geo)
     }
 
@@ -140,18 +147,38 @@ export async function processItem(db: SupabaseClient, item: ItemRow): Promise<vo
   }
 }
 
-// Kostenlose Adresssuche über OpenStreetMap (Nominatim)
-async function geocode(q: string): Promise<{ lat: number; lng: number } | null> {
-  if (!q.trim()) return null
-  try {
-    const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(q)}`, {
-      headers: { 'user-agent': 'think-tank-personal-app/1.0', 'accept-language': 'de' },
-      signal: AbortSignal.timeout(8000),
-    })
-    if (!res.ok) return null
-    const [hit] = await res.json()
-    return hit ? { lat: Number(hit.lat), lng: Number(hit.lon) } : null
-  } catch {
-    return null
+// Kostenlose Ortssuche mit OpenStreetMap-Daten: zuerst Nominatim, als Reserve Photon.
+// Nominatim erlaubt höchstens eine Anfrage pro Sekunde, deshalb die Pause dazwischen.
+async function geocode(variants: (string | undefined)[][]): Promise<{ lat: number; lng: number } | null> {
+  // Nur Suchen mit mindestens zwei Angaben, sonst landet z. B. "Café Central" in der falschen Stadt.
+  const queries = [...new Set(variants.map((v) => v.filter((x) => x?.trim())).filter((v) => v.length >= 2).map((v) => v.join(', ')))]
+  for (const [i, q] of queries.entries()) {
+    if (i > 0) await new Promise((r) => setTimeout(r, 1100))
+    const res = await searchPlace(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(q)}`)
+    if (res === null) break // Dienst nicht erreichbar oder lehnt ab: nicht weiter anfragen
+    const hit = (res as { lat: string; lon: string }[])[0]
+    if (hit) return { lat: Number(hit.lat), lng: Number(hit.lon) }
   }
+  if (queries[0]) {
+    const res = await searchPlace(`https://photon.komoot.io/api/?limit=1&lang=de&q=${encodeURIComponent(queries[0])}`)
+    const c = (res as { features?: { geometry: { coordinates: [number, number] } }[] } | null)?.features?.[0]?.geometry.coordinates
+    if (c) return { lat: c[1], lng: c[0] }
+  }
+  return null
+}
+
+async function searchPlace(url: string): Promise<unknown | null> {
+  const host = new URL(url).hostname
+  try {
+    const res = await fetch(url, {
+      headers: { 'user-agent': 'think-tank-personal-app/1.0', 'accept-language': 'de' },
+      signal: AbortSignal.timeout(6000),
+    })
+    if (res.ok) return await res.json()
+    await res.body?.cancel()
+    console.warn(`Ortssuche ${host}: HTTP ${res.status}`)
+  } catch (e) {
+    console.warn(`Ortssuche ${host}: ${(e as Error)?.name}`)
+  }
+  return null
 }

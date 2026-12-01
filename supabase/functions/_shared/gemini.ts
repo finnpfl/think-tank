@@ -27,7 +27,7 @@ const SCHEMA = {
     key_points: { type: 'ARRAY', items: { type: 'STRING' }, description: '2–6 Kernpunkte auf Deutsch. Bei Rezepten: Zutaten/Schritte, bei Orten: was es dort gibt.' },
     tags: { type: 'ARRAY', items: { type: 'STRING' }, description: '3–6 Schlagworte, kleingeschrieben, Deutsch.' },
     category: { type: 'STRING', enum: [...CATEGORIES] },
-    collection: { type: 'STRING', description: 'Name der Sammlung. Bevorzugt eine bestehende, sonst ein neuer kurzer Name (1–3 Wörter).' },
+    collection: { type: 'STRING', description: 'Name der Sammlung. Bevorzugt eine bestehende, sonst ein neuer kurzer Name (1–3 Wörter). Ohne Emoji.' },
     collection_emoji: { type: 'STRING', description: 'Ein passendes Emoji für die Sammlung.' },
     extracted_text: { type: 'STRING', description: 'Bei Bildern/Screenshots: der erkennbare Text (wörtlich, gekürzt auf das Wesentliche). Sonst leer.' },
     place: {
@@ -35,11 +35,12 @@ const SCHEMA = {
       nullable: true,
       description: 'Nur wenn es um einen konkreten, realen Ort geht (Restaurant, Café, Sehenswürdigkeit, Hotel, Laden). Sonst null.',
       properties: {
-        name: { type: 'STRING' },
-        address: { type: 'STRING' },
-        city: { type: 'STRING' },
-        country: { type: 'STRING' },
+        name: { type: 'STRING', description: 'Name des Ortes, z. B. "Café Central".' },
+        address: { type: 'STRING', description: 'Nur Straße und Hausnummer, ohne Stadt und Land. Leer, wenn unbekannt.' },
+        city: { type: 'STRING', description: 'Nur die Stadt, z. B. "Wien". Leer, wenn unbekannt.' },
+        country: { type: 'STRING', description: 'Nur das Land, z. B. "Österreich". Leer, wenn unbekannt.' },
       },
+      required: ['name', 'address', 'city', 'country'],
     },
   },
   required: ['title', 'summary', 'key_points', 'tags', 'category', 'collection', 'collection_emoji'],
@@ -64,50 +65,78 @@ export class GeminiError extends Error {
   }
 }
 
+// Versuche nacheinander: schnelles Modell, Ersatzmodell, noch einmal das schnelle.
+// Zusammen höchstens ca. 100 Sekunden, damit die Server-Funktion nicht vorher beendet wird.
+const FALLBACK_MODEL = 'gemini-flash-latest'
+const TIMEOUTS_MS = [35_000, 35_000, 30_000]
+
 export async function analyze(opts: {
   apiKey: string
   model: string
   parts: Part[]
 }): Promise<Analysis> {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(opts.model)}:generateContent`
-  const body = {
+  const body = JSON.stringify({
     systemInstruction: { parts: [{ text: SYSTEM }] },
     contents: [{ role: 'user', parts: opts.parts }],
     generationConfig: {
-      temperature: 0.3,
       responseMimeType: 'application/json',
       responseSchema: SCHEMA,
+      // Zusammenfassen und Einsortieren braucht kein langes Nachdenken.
+      thinkingConfig: { thinkingLevel: 'low' },
     },
-  }
+  })
 
-  let lastErr: unknown
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-goog-api-key': opts.apiKey },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(60000),
-    })
-    if (res.ok) {
-      const data = await res.json()
-      const text: string | undefined = data?.candidates?.[0]?.content?.parts
-        ?.map((p: { text?: string }) => p.text ?? '')
-        .join('')
-      if (!text) throw new GeminiError('Gemini hat keine Antwort geliefert (evtl. Inhalt blockiert).')
-      return normalize(JSON.parse(text))
-    }
-    const errText = await res.text()
-    if (res.status === 429 || res.status >= 500) {
+  let lastErr: GeminiError | undefined
+  for (const [attempt, timeout] of TIMEOUTS_MS.entries()) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, 1500))
+    const model = attempt === 1 ? FALLBACK_MODEL : opts.model
+    const started = Date.now()
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-goog-api-key': opts.apiKey },
+          body,
+          signal: AbortSignal.timeout(timeout),
+        },
+      )
+      if (res.ok) {
+        const data = await res.json()
+        const text: string | undefined = data?.candidates?.[0]?.content?.parts
+          ?.map((p: { text?: string }) => p.text ?? '')
+          .join('')
+        if (!text) throw new GeminiError('Gemini hat keine Antwort geliefert (evtl. Inhalt blockiert).')
+        console.log(`Gemini ${model}: ok nach ${Date.now() - started} ms`)
+        return normalize(JSON.parse(text))
+      }
+      const errText = await res.text()
+      if (res.status === 429) {
+        lastErr = new GeminiError('Gemini-Kontingent gerade ausgeschöpft – bitte später „Neu aufbereiten“.', true)
+      } else if (res.status === 404 || res.status >= 500) {
+        lastErr = new GeminiError(`Gemini (${model}) gerade nicht verfügbar (${res.status}) – bitte später „Neu aufbereiten“.`, true)
+      } else {
+        throw new GeminiError(`Gemini-Fehler ${res.status}: ${errText.slice(0, 300)}`)
+      }
+    } catch (e) {
+      if (e instanceof GeminiError) throw e
+      const name = (e as Error)?.name
       lastErr = new GeminiError(
-        res.status === 429 ? 'Gemini-Kontingent gerade ausgeschöpft – bitte später „Neu aufbereiten“.' : `Gemini nicht erreichbar (${res.status}).`,
+        name === 'TimeoutError' || name === 'AbortError'
+          ? 'Gemini hat nicht rechtzeitig geantwortet – bitte später „Neu aufbereiten“.'
+          : `Antwort von Gemini nicht nutzbar: ${String((e as Error)?.message ?? e).slice(0, 150)}`,
         true,
       )
-      await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)))
-      continue
     }
-    throw new GeminiError(`Gemini-Fehler ${res.status}: ${errText.slice(0, 300)}`)
+    console.warn(`Gemini ${model}: Versuch ${attempt + 1} fehlgeschlagen nach ${Date.now() - started} ms: ${lastErr.message}`)
   }
-  throw lastErr
+  throw lastErr!
+}
+
+// Entfernt Emojis und Flaggen am Anfang und Ende ("🇦🇹 Wien" wird zu "Wien").
+export function cleanCollectionName(name: string): string {
+  const deco = '[\\p{Extended_Pictographic}\\p{Regional_Indicator}\\p{Emoji_Modifier}\\u200d\\ufe0f\\u20e3\\s]+'
+  return name.replace(new RegExp(`^${deco}|${deco}$`, 'gu'), '').replace(/\s+/g, ' ')
 }
 
 function normalize(a: Partial<Analysis>): Analysis {
@@ -120,7 +149,7 @@ function normalize(a: Partial<Analysis>): Analysis {
     key_points: list(a.key_points).slice(0, 8),
     tags: [...new Set(list(a.tags).map((t) => t.toLowerCase().replace(/^#/, '')))].slice(0, 8),
     category,
-    collection: clean(a.collection).slice(0, 40) || category,
+    collection: cleanCollectionName(clean(a.collection)).slice(0, 40) || category,
     collection_emoji: clean(a.collection_emoji).slice(0, 8) || '📁',
     extracted_text: clean(a.extracted_text) || undefined,
     place: a.place && (clean(a.place.name) || clean(a.place.address)) ? a.place : null,
